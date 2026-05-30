@@ -14,6 +14,11 @@ dotenv.config({ path: path.join(apiRoot, ".env.local"), override: true });
 const env = process.env;
 
 export const PORT = parseInt(env.PORT || "4000", 10);
+export const NODE_ENV = env.NODE_ENV || "development";
+export const HEALTHCHECK_STRICT_DB =
+  env.HEALTHCHECK_STRICT_DB != null
+    ? env.HEALTHCHECK_STRICT_DB === "true"
+    : NODE_ENV === "production";
 
 export const DFLOW_API_KEY = env.DFLOW_API_KEY || "";
 export const DFLOW_METADATA_BASE =

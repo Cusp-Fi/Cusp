@@ -1,0 +1,214 @@
+spec CuspLeverage
+
+// This spec models the current program as an admin-operated leverage engine.
+// It does not pretend fills or closes are oracle-verified; the current contract
+// still trusts an admin-controlled execution path for those transitions.
+
+const MARKET_TICKER_LEN = 32
+
+type Side
+  | Yes
+  | No
+
+type PositionStatus
+  | Empty
+  | Pending
+  | Open
+  | Closed
+  | Liquidated
+
+type State
+  | Uninitialized
+  | Active of {
+      admin                : Pubkey,
+      usdc_mint            : Pubkey,
+      max_leverage         : U16,
+      liquidation_threshold: U8,
+      total_positions      : U64,
+      total_open_positions : U64,
+      total_volume         : U64,
+      is_paused            : Bool,
+      owner                : Pubkey,
+      market_ticker        : Map[MARKET_TICKER_LEN] U8,
+      side                 : Side,
+      margin_usdc          : U64,
+      borrowed_usdc        : U64,
+      total_usdc           : U64,
+      leverage_bps         : U16,
+      outcome_tokens       : U64,
+      entry_price_bps      : U16,
+      status               : PositionStatus,
+      position_id          : U64,
+    }
+
+type Error
+  | MarginTooLow
+  | InvalidLeverage
+  | InvalidPositionStatus
+  | NotLiquidatable
+  | ProtocolPaused
+  | Unauthorized
+  | InvalidInstruction
+  | InvalidAccount
+  | Overflow
+  | MathOverflow
+
+invariant protocol_parameters_bounded :
+  state.max_leverage >= 100 /\ state.liquidation_threshold <= 100
+
+invariant open_position_count_bounded :
+  state.total_open_positions <= state.total_positions
+
+property position_accounting_well_formed :
+  state.total_open_positions <= state.total_positions
+  preserved_by [initialize, open_position, fill_position, close_position, liquidate, set_paused]
+
+handler initialize (max_leverage : U16) : State.Uninitialized -> State.Active {
+  auth admin
+
+  accounts {
+    admin          : signer, writable
+    protocol_state : writable
+    usdc_mint      : writable
+    system_program : program
+  }
+
+  requires max_leverage >= 100 else InvalidLeverage
+  establishes protocol_parameters_bounded
+  establishes open_position_count_bounded
+
+  effect {
+    admin := admin
+    usdc_mint := usdc_mint
+    max_leverage := max_leverage
+    liquidation_threshold := 80
+    total_positions := 0
+    total_open_positions := 0
+    total_volume := 0
+    is_paused := false
+  }
+}
+
+handler open_position (margin_usdc : U64) (leverage_bps : U16) (market_ticker : Map[MARKET_TICKER_LEN] U8) (side : Side) : State.Active -> State.Active {
+  permissionless
+
+  accounts {
+    user            : signer, writable
+    protocol_state  : writable
+    position        : writable
+    position_escrow : writable
+    usdc_mint       : writable
+    user_usdc_account : writable, token
+    token_program   : program
+    system_program  : program
+  }
+
+  requires not state.is_paused else ProtocolPaused
+  requires margin_usdc >= 1_000_000 else MarginTooLow
+  requires leverage_bps >= 100 /\ leverage_bps <= state.max_leverage else InvalidLeverage
+  invariant protocol_parameters_bounded
+  invariant open_position_count_bounded
+
+  effect {
+    owner := user
+    market_ticker := market_ticker
+    side := side
+    margin_usdc := margin_usdc
+    leverage_bps := leverage_bps
+    outcome_tokens := 0
+    entry_price_bps := 0
+    status := Pending
+    total_positions += 1
+    total_open_positions += 1
+  }
+
+  transfers {
+    from user_usdc_account to position_escrow amount margin_usdc authority user
+  }
+}
+
+handler fill_position (outcome_tokens : U64) (entry_price_bps : U16) : State.Active -> State.Active {
+  auth admin
+
+  accounts {
+    admin          : signer
+    protocol_state : writable
+    position       : writable
+  }
+
+  requires state.status == Pending else InvalidPositionStatus
+  requires entry_price_bps <= 10_000 else InvalidInstruction
+  invariant protocol_parameters_bounded
+  invariant open_position_count_bounded
+
+  effect {
+    outcome_tokens := outcome_tokens
+    entry_price_bps := entry_price_bps
+    status := Open
+  }
+}
+
+handler close_position (usdc_received : U64) : State.Active -> State.Active {
+  auth admin
+
+  accounts {
+    admin           : signer
+    protocol_state  : writable
+    position        : writable
+    position_owner  : writable
+    position_escrow : writable, token
+    user_usdc_account : writable, token
+    token_program   : program
+  }
+
+  requires state.status == Open else InvalidPositionStatus
+  requires state.total_open_positions >= 1 else MathOverflow
+  invariant protocol_parameters_bounded
+  invariant open_position_count_bounded
+
+  effect {
+    status := Closed
+    total_open_positions -= 1
+  }
+
+  transfers {
+    from position_escrow to user_usdc_account amount usdc_received authority admin
+  }
+}
+
+handler liquidate (current_price_bps : U16) : State.Active -> State.Active {
+  auth admin
+
+  accounts {
+    admin           : signer
+    protocol_state  : writable
+    position        : writable
+  }
+
+  requires state.status == Open else InvalidPositionStatus
+  requires current_price_bps <= 10_000 else InvalidInstruction
+  requires state.total_open_positions >= 1 else MathOverflow
+  invariant protocol_parameters_bounded
+  invariant open_position_count_bounded
+
+  effect {
+    status := Liquidated
+    total_open_positions -= 1
+  }
+}
+
+handler set_paused (paused : Bool) : State.Active -> State.Active {
+  auth admin
+
+  accounts {
+    admin          : signer
+    protocol_state : writable
+  }
+
+  invariant protocol_parameters_bounded
+  invariant open_position_count_bounded
+
+  effect {
+    is_paused := paused
+  }
+}

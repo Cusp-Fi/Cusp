@@ -24,7 +24,7 @@ import {
   transferUsdcFromMainnetPool,
 } from "../solana/token-ops.js";
 import { PublicKey } from "@solana/web3.js";
-import { fetchMarket, fetchMarketByMint } from "./dflow-adapter.service.js";
+import { fetchMarket, fetchMarketByMint, fetchOrderbook } from "./dflow-adapter.service.js";
 
 type OutcomeSide = "YES" | "NO";
 type OutcomeTier = "low" | "medium" | "high" | "ineligible";
@@ -94,8 +94,10 @@ interface CollateralPositionWithLoanRow {
   borrowed_amount_usdc: string | number | null;
   accrued_interest_usdc: string | number | null;
   health_factor: string | number | null;
+  loan_metadata: Record<string, unknown> | null;
   borrow_tx_signature: string | null;
   expires_at: string | null;
+  resolution_time?: number | null;
 }
 
 export interface WalletOutcomeHoldingResult {
@@ -206,6 +208,11 @@ export interface OutcomeLoanListItem {
   status: string;
   borrowed_amount_usdc: number;
   health_factor: number | null;
+  liquidation_value_usdc: number | null;
+  executable_bid_price: number | null;
+  liquidation_fill_ratio: number | null;
+  price_source: string | null;
+  health_updated_at: string | null;
   max_ltv_bps: number;
   liquidation_threshold_bps: number;
   collateral_value_usdc: number;
@@ -235,6 +242,11 @@ export interface OutcomeCollateralPositionListItem {
   borrowed_amount_usdc: number;
   accrued_interest_usdc: number;
   health_factor: number | null;
+  liquidation_value_usdc: number | null;
+  executable_bid_price: number | null;
+  liquidation_fill_ratio: number | null;
+  price_source: string | null;
+  health_updated_at: string | null;
   deposit_tx_signature: string | null;
   borrow_tx_signature: string | null;
   expires_at: string | null;
@@ -358,6 +370,190 @@ function buildRiskAssessment(params: {
   };
 }
 
+type HealthPriceSource = "orderbook_bid_depth" | "fallback_mark_haircut" | "market_unavailable";
+
+interface LiveHealthResult {
+  health_factor: number | null;
+  liquidation_value_usdc: number;
+  executable_bid_price: number | null;
+  liquidation_fill_ratio: number | null;
+  price_source: HealthPriceSource;
+  data_is_stale: boolean;
+  should_queue_liquidation: boolean;
+  reason: "ltv_breach" | "expiry" | "market_halt" | null;
+  metadata: Record<string, unknown>;
+}
+
+interface ActiveOutcomeLoanHealthRow {
+  loan_id: string;
+  wallet_address: string;
+  collateral_lot_id: string;
+  market_ticker: string;
+  side: OutcomeSide;
+  quantity: string | number;
+  borrowed_amount_usdc: string | number;
+  accrued_interest_usdc: string | number;
+  risk_tier: OutcomeTier;
+  max_ltv_bps: number;
+  liquidation_threshold_bps: number;
+  expires_at: string | null;
+}
+
+function executableBidFromOrderbook(
+  bids: Record<string, string | number> | undefined,
+  quantity: number
+): { price: number; fillRatio: number; notional: number } {
+  if (!bids || quantity <= 0) return { price: 0, fillRatio: 0, notional: 0 };
+
+  const levels = Object.entries(bids)
+    .map(([price, qty]) => ({
+      price: Number(price),
+      quantity: Number(qty),
+    }))
+    .filter((level) => level.price > 0 && level.quantity > 0)
+    .sort((a, b) => b.price - a.price);
+
+  let remaining = quantity;
+  let filled = 0;
+  let notional = 0;
+
+  for (const level of levels) {
+    if (remaining <= 0) break;
+    const fill = Math.min(remaining, level.quantity);
+    filled += fill;
+    notional += fill * level.price;
+    remaining -= fill;
+  }
+
+  return {
+    price: quantity > 0 ? notional / quantity : 0,
+    fillRatio: quantity > 0 ? Math.min(1, filled / quantity) : 0,
+    notional,
+  };
+}
+
+function timeToExpiryHaircut(resolutionTime: number | null): number {
+  if (!resolutionTime || !Number.isFinite(resolutionTime)) return 0.75;
+  const hours = (resolutionTime * 1000 - Date.now()) / 3_600_000;
+  if (hours <= 0) return 0;
+  if (hours < 24) return 0.35;
+  if (hours < 48) return 0.55;
+  if (hours < 168) return 0.7 + (hours / 168) * 0.3;
+  return 1;
+}
+
+function riskTierHaircut(tier: OutcomeTier): number {
+  if (tier === "low") return 0.8;
+  if (tier === "medium") return 0.65;
+  if (tier === "high") return 0.5;
+  return 0.25;
+}
+
+function liquidityHaircut(fillRatio: number): number {
+  if (fillRatio <= 0) return 0;
+  return Math.max(0.35, Math.min(1, 0.4 + fillRatio * 0.6));
+}
+
+function liveHealthMetadata(metadata: unknown): Record<string, any> {
+  if (!metadata || typeof metadata !== "object") return {};
+  const live = (metadata as Record<string, unknown>).live_health;
+  return live && typeof live === "object" ? (live as Record<string, any>) : {};
+}
+
+async function computeLiveHealth(row: ActiveOutcomeLoanHealthRow): Promise<LiveHealthResult> {
+  const quantity = toNumber(row.quantity);
+  const debt = toNumber(row.borrowed_amount_usdc) + toNumber(row.accrued_interest_usdc);
+  if (quantity <= 0 || debt <= 0) {
+    return {
+      health_factor: null,
+      liquidation_value_usdc: 0,
+      executable_bid_price: null,
+      liquidation_fill_ratio: null,
+      price_source: "market_unavailable",
+      data_is_stale: true,
+      should_queue_liquidation: false,
+      reason: null,
+      metadata: { reason: "invalid_quantity_or_debt" },
+    };
+  }
+
+  let market: any = null;
+  try {
+    market = await fetchMarket(row.market_ticker);
+  } catch {
+    return {
+      health_factor: null,
+      liquidation_value_usdc: 0,
+      executable_bid_price: null,
+      liquidation_fill_ratio: null,
+      price_source: "market_unavailable",
+      data_is_stale: true,
+      should_queue_liquidation: false,
+      reason: null,
+      metadata: { reason: "market_unavailable" },
+    };
+  }
+
+  const resolutionTime =
+    toNumber(market?.expirationTime) > 0 ? toNumber(market.expirationTime) : null;
+  const status = String(market?.status ?? "unknown");
+  const timeHaircut = timeToExpiryHaircut(resolutionTime);
+  const riskHaircut = riskTierHaircut(row.risk_tier);
+
+  let executableBidPrice: number | null = null;
+  let fillRatio: number | null = null;
+  let priceSource: HealthPriceSource = "fallback_mark_haircut";
+  let dataIsStale = false;
+
+  try {
+    const orderbook = await fetchOrderbook(row.market_ticker);
+    const bids = row.side === "YES" ? orderbook.yes_bids : orderbook.no_bids;
+    const executable = executableBidFromOrderbook(bids, quantity);
+    executableBidPrice = executable.price;
+    fillRatio = executable.fillRatio;
+    priceSource = "orderbook_bid_depth";
+  } catch {
+    const markPrice = sidePriceFromMarket(market, row.side);
+    executableBidPrice = markPrice > 0 ? markPrice * 0.5 : 0;
+    fillRatio = null;
+    priceSource = "fallback_mark_haircut";
+    dataIsStale = true;
+  }
+
+  const fillHaircut = fillRatio == null ? 0.5 : liquidityHaircut(fillRatio);
+  const statusHaircut = status === "active" ? 1 : 0;
+  const liquidationValue =
+    quantity * Math.max(0, executableBidPrice ?? 0) * fillHaircut * timeHaircut * riskHaircut * statusHaircut;
+  const healthFactor = debt > 0 ? liquidationValue / debt : null;
+
+  const expired =
+    row.expires_at != null && new Date(row.expires_at).getTime() <= Date.now();
+  const marketHalted = status !== "active";
+  const belowThreshold = healthFactor != null && healthFactor < 1;
+
+  return {
+    health_factor: healthFactor,
+    liquidation_value_usdc: liquidationValue,
+    executable_bid_price: executableBidPrice,
+    liquidation_fill_ratio: fillRatio,
+    price_source: priceSource,
+    data_is_stale: dataIsStale,
+    should_queue_liquidation:
+      expired || marketHalted || (belowThreshold && !dataIsStale && priceSource === "orderbook_bid_depth"),
+    reason: expired ? "expiry" : marketHalted ? "market_halt" : belowThreshold ? "ltv_breach" : null,
+    metadata: {
+      debt_usdc: debt,
+      market_status: status,
+      resolution_time: resolutionTime,
+      time_haircut: timeHaircut,
+      risk_haircut: riskHaircut,
+      liquidity_haircut: fillHaircut,
+      data_is_stale: dataIsStale,
+      formula: "quantity * executable_bid_price * liquidity_haircut * time_haircut * risk_haircut",
+    },
+  };
+}
+
 async function getOrCreateUserId(walletAddress: string, client?: PoolClient): Promise<string> {
   const sql = `
     insert into public.users (wallet_address)
@@ -457,6 +653,182 @@ async function currentConcentrationBps(poolId: string, marketTicker: string): Pr
   const totalDeposited = toNumber(row.total_deposited);
   if (totalDeposited <= 0) return 0;
   return Math.round((toNumber(row.market_exposure) / totalDeposited) * BPS_DENOMINATOR);
+}
+
+export async function syncOutcomeLoanHealth(params?: {
+  wallet_address?: string;
+  loan_id?: string;
+  queue_liquidations?: boolean;
+}): Promise<{
+  checked: number;
+  updated: number;
+  queued: number;
+  results: Array<{
+    loan_id: string;
+    health_factor: number | null;
+    liquidation_value_usdc: number;
+    price_source: string;
+    queued: boolean;
+    reason: string | null;
+  }>;
+}> {
+  const filters: string[] = ["ol.status = 'active'"];
+  const values: unknown[] = [];
+  if (params?.wallet_address) {
+    values.push(params.wallet_address);
+    filters.push(`ol.wallet_address = $${values.length}`);
+  }
+  if (params?.loan_id) {
+    values.push(params.loan_id);
+    filters.push(`ol.id = $${values.length}`);
+  }
+
+  const loans = await railwayQuery<ActiveOutcomeLoanHealthRow>(
+    `
+      select
+        ol.id as loan_id,
+        ol.wallet_address,
+        ol.collateral_lot_id,
+        ol.borrowed_amount_usdc,
+        ol.accrued_interest_usdc,
+        ol.expires_at,
+        ol.max_ltv_bps,
+        ol.liquidation_threshold_bps,
+        cl.market_ticker,
+        cl.side,
+        cl.quantity,
+        cl.risk_tier
+      from public.outcome_loans ol
+      join public.collateral_lots cl on cl.id = ol.collateral_lot_id
+      where ${filters.join(" and ")}
+      order by ol.opened_at asc
+      limit 100
+    `,
+    values
+  );
+
+  let updated = 0;
+  let queued = 0;
+  const results: Array<{
+    loan_id: string;
+    health_factor: number | null;
+    liquidation_value_usdc: number;
+    price_source: string;
+    queued: boolean;
+    reason: string | null;
+  }> = [];
+
+  for (const row of loans.rows) {
+    const live = await computeLiveHealth(row);
+    const metadata = JSON.stringify({
+      ...live.metadata,
+      liquidation_value_usdc: live.liquidation_value_usdc,
+      executable_bid_price: live.executable_bid_price,
+      liquidation_fill_ratio: live.liquidation_fill_ratio,
+      price_source: live.price_source,
+      health_updated_at: new Date().toISOString(),
+    });
+
+    await railwayQuery(
+      `
+        update public.outcome_loans
+        set
+          health_factor = $2,
+          metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object(
+            'live_health', $3::jsonb
+          ),
+          updated_at = now()
+        where id = $1
+      `,
+      [row.loan_id, live.health_factor, metadata]
+    );
+
+    await railwayQuery(
+      `
+        insert into public.collateral_price_snapshots (
+          collateral_lot_id,
+          market_ticker,
+          price,
+          value_usdc,
+          risk_score
+        )
+        values ($1, $2, $3, $4, null)
+      `,
+      [
+        row.collateral_lot_id,
+        row.market_ticker,
+        live.executable_bid_price ?? 0,
+        live.liquidation_value_usdc,
+      ]
+    );
+
+    updated++;
+    let didQueue = false;
+    if (params?.queue_liquidations && live.should_queue_liquidation && live.reason) {
+      const existing = await railwayQuery<{ id: string }>(
+        `
+          select id
+          from public.liquidation_events
+          where outcome_loan_id = $1
+            and status in ('queued', 'started')
+          limit 1
+        `,
+        [row.loan_id]
+      );
+
+      if (!existing.rows[0]) {
+        await railwayQuery(
+          `
+            insert into public.liquidation_events (
+              outcome_loan_id,
+              collateral_lot_id,
+              reason,
+              trigger_price,
+              collateral_value_usdc,
+              status,
+              metadata
+            )
+            values ($1, $2, $3, $4, $5, 'queued', $6::jsonb)
+          `,
+          [
+            row.loan_id,
+            row.collateral_lot_id,
+            live.reason,
+            live.executable_bid_price,
+            live.liquidation_value_usdc,
+            JSON.stringify({
+              mode: "verified_liquidator_rfq_mvp",
+              ...live.metadata,
+              price_source: live.price_source,
+              health_factor: live.health_factor,
+            }),
+          ]
+        );
+        await railwayQuery(
+          `update public.outcome_loans set status = 'liquidating', updated_at = now() where id = $1`,
+          [row.loan_id]
+        );
+        didQueue = true;
+        queued++;
+      }
+    }
+
+    results.push({
+      loan_id: row.loan_id,
+      health_factor: live.health_factor,
+      liquidation_value_usdc: live.liquidation_value_usdc,
+      price_source: live.price_source,
+      queued: didQueue,
+      reason: live.reason,
+    });
+  }
+
+  return {
+    checked: loans.rows.length,
+    updated,
+    queued,
+    results,
+  };
 }
 
 export async function listWalletOutcomeHoldings(
@@ -779,11 +1151,16 @@ export async function listOutcomeLoans(params: {
 }): Promise<OutcomeLoanListItem[]> {
   if (!params.wallet_address) return [];
 
+  await syncOutcomeLoanHealth({ wallet_address: params.wallet_address }).catch((error) => {
+    console.warn("[outcome-loans] live health sync failed:", error);
+  });
+
   const result = await railwayQuery<{
     id: string;
     status: string;
     borrowed_amount_usdc: string | number;
     health_factor: string | number | null;
+    metadata: Record<string, unknown> | null;
     max_ltv_bps: number;
     liquidation_threshold_bps: number;
     expires_at: string | null;
@@ -797,6 +1174,7 @@ export async function listOutcomeLoans(params: {
         ol.status,
         ol.borrowed_amount_usdc,
         ol.health_factor,
+        ol.metadata,
         ol.max_ltv_bps,
         ol.liquidation_threshold_bps,
         ol.expires_at,
@@ -806,24 +1184,57 @@ export async function listOutcomeLoans(params: {
       from public.outcome_loans ol
       join public.collateral_lots cl on cl.id = ol.collateral_lot_id
       where ol.wallet_address = $1
-        and ol.status in ('active', 'pending')
+        and ol.status in ('active', 'pending', 'liquidating')
       order by ol.opened_at desc
     `,
     [params.wallet_address]
   );
 
-  return result.rows.map((row) => ({
-    id: row.id,
-    status: row.status,
-    borrowed_amount_usdc: toNumber(row.borrowed_amount_usdc),
-    health_factor: row.health_factor != null ? toNumber(row.health_factor) : null,
-    max_ltv_bps: row.max_ltv_bps,
-    liquidation_threshold_bps: row.liquidation_threshold_bps,
-    collateral_value_usdc: toNumber(row.snapshot_value_usdc),
-    market_ticker: row.market_ticker,
-    side: row.side,
-    expires_at: row.expires_at,
-  }));
+  return Promise.all(
+    result.rows.map(async (row) => {
+      let market: any = null;
+      try {
+        market = await fetchMarket(row.market_ticker);
+      } catch {
+        market = null;
+      }
+
+      return {
+        id: row.id,
+        status: row.status,
+        borrowed_amount_usdc: toNumber(row.borrowed_amount_usdc),
+        health_factor: row.health_factor != null ? toNumber(row.health_factor) : null,
+        liquidation_value_usdc:
+          liveHealthMetadata(row.metadata).liquidation_value_usdc != null
+            ? toNumber(liveHealthMetadata(row.metadata).liquidation_value_usdc)
+            : null,
+        executable_bid_price:
+          liveHealthMetadata(row.metadata).executable_bid_price != null
+            ? toNumber(liveHealthMetadata(row.metadata).executable_bid_price)
+            : null,
+        liquidation_fill_ratio:
+          liveHealthMetadata(row.metadata).liquidation_fill_ratio != null
+            ? toNumber(liveHealthMetadata(row.metadata).liquidation_fill_ratio)
+            : null,
+        price_source:
+          typeof liveHealthMetadata(row.metadata).price_source === "string"
+            ? liveHealthMetadata(row.metadata).price_source
+            : null,
+        health_updated_at:
+          typeof liveHealthMetadata(row.metadata).health_updated_at === "string"
+            ? liveHealthMetadata(row.metadata).health_updated_at
+            : null,
+        max_ltv_bps: row.max_ltv_bps,
+        liquidation_threshold_bps: row.liquidation_threshold_bps,
+        collateral_value_usdc: toNumber(row.snapshot_value_usdc),
+        market_ticker: row.market_ticker,
+        side: row.side,
+        expires_at: row.expires_at,
+        resolution_time:
+          toNumber(market?.expirationTime) > 0 ? toNumber(market.expirationTime) : null,
+      };
+    })
+  );
 }
 
 async function listOnchainCustodiedCollateral(walletAddress: string): Promise<OnchainCustodiedCollateral[]> {
@@ -916,6 +1327,10 @@ export async function listOutcomeCollateralPositions(params: {
 }): Promise<OutcomeCollateralPositionListItem[]> {
   if (!params.wallet_address) return [];
 
+  await syncOutcomeLoanHealth({ wallet_address: params.wallet_address }).catch((error) => {
+    console.warn("[outcome-collateral] live health sync failed:", error);
+  });
+
   const result = await railwayQuery<CollateralPositionWithLoanRow>(
     `
       select
@@ -938,6 +1353,7 @@ export async function listOutcomeCollateralPositions(params: {
         ol.borrowed_amount_usdc,
         ol.accrued_interest_usdc,
         ol.health_factor,
+        ol.metadata as loan_metadata,
         ol.borrow_tx_signature,
         ol.expires_at
       from public.collateral_lots cl
@@ -1001,9 +1417,31 @@ export async function listOutcomeCollateralPositions(params: {
           borrowed_amount_usdc: toNumber(row.borrowed_amount_usdc),
           accrued_interest_usdc: toNumber(row.accrued_interest_usdc),
           health_factor: row.health_factor != null ? toNumber(row.health_factor) : null,
+          liquidation_value_usdc:
+            liveHealthMetadata(row.loan_metadata).liquidation_value_usdc != null
+              ? toNumber(liveHealthMetadata(row.loan_metadata).liquidation_value_usdc)
+              : null,
+          executable_bid_price:
+            liveHealthMetadata(row.loan_metadata).executable_bid_price != null
+              ? toNumber(liveHealthMetadata(row.loan_metadata).executable_bid_price)
+              : null,
+          liquidation_fill_ratio:
+            liveHealthMetadata(row.loan_metadata).liquidation_fill_ratio != null
+              ? toNumber(liveHealthMetadata(row.loan_metadata).liquidation_fill_ratio)
+              : null,
+          price_source:
+            typeof liveHealthMetadata(row.loan_metadata).price_source === "string"
+              ? liveHealthMetadata(row.loan_metadata).price_source
+              : null,
+          health_updated_at:
+            typeof liveHealthMetadata(row.loan_metadata).health_updated_at === "string"
+              ? liveHealthMetadata(row.loan_metadata).health_updated_at
+              : null,
           deposit_tx_signature: row.deposit_tx_signature,
           borrow_tx_signature: row.borrow_tx_signature,
           expires_at: row.expires_at,
+          resolution_time:
+            toNumber(market?.expirationTime) > 0 ? toNumber(market.expirationTime) : null,
           custody_wallet: custodyWallet,
           created_at: row.created_at,
           updated_at: row.updated_at,
@@ -1056,9 +1494,16 @@ export async function listOutcomeCollateralPositions(params: {
         borrowed_amount_usdc: 0,
         accrued_interest_usdc: 0,
         health_factor: null,
+        liquidation_value_usdc: null,
+        executable_bid_price: null,
+        liquidation_fill_ratio: null,
+        price_source: null,
+        health_updated_at: null,
         deposit_tx_signature: row.deposit_tx_signature,
         borrow_tx_signature: null,
         expires_at: null,
+        resolution_time:
+          toNumber(market?.expirationTime) > 0 ? toNumber(market.expirationTime) : null,
         custody_wallet: custodyWallet,
         created_at: row.created_at,
         updated_at: row.created_at,

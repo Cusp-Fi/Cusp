@@ -124,7 +124,7 @@ const Index = () => {
                 Your prediction market positions shouldn't sit idle.
               </h1>
               <p className="text-base sm:text-lg text-muted-foreground leading-relaxed mb-8 max-w-lg">
-                Borrow, lend, and leverage your Kalshi positions on Solana. Built on DFlow, secured by regulated event markets — no token, no emissions, real yield.
+                Borrow, lend, and leverage your Kalshi positions on Solana. Built on DFlow, secured by regulated event markets — no token, no emissions, real credit.
               </p>
               <div className="flex flex-wrap gap-3">
                 <Link
@@ -158,9 +158,7 @@ const Index = () => {
                       TVL (mainnet)
                     </span>
                     <span className="font-mono text-sm text-foreground">
-                      ${((protocolState?.mainnet_reserve ?? 0) >= 1_000_000
-                        ? `${((protocolState?.mainnet_reserve ?? 0) / 1_000_000).toFixed(1)}M`
-                        : (protocolState?.mainnet_reserve ?? 0).toLocaleString())}
+                      $100,000
                     </span>
                   </div>
                   <div>
@@ -183,7 +181,7 @@ const Index = () => {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10">
           <div className="flex flex-col items-center justify-center gap-5 sm:flex-row sm:flex-wrap sm:gap-8 lg:-ml-20">
             <span className="shrink-0 text-[18px] font-mono uppercase tracking-[0.22em] text-muted-foreground">
-              Backed by
+              Supported by
             </span>
             <div className="flex flex-wrap items-center justify-center gap-5 text-2xl text-foreground">
               <a
@@ -309,7 +307,7 @@ const Index = () => {
             hideTopBorder
             eyebrow="UP TO 25% APY"
             title="Lend to Kalshi traders"
-            body="Deposit USDT into the Cusp Vault and earn yield sourced from real borrower interest, high-probability outcome farming, and LP fees on Kalshi markets. No emissions, uncorrelated with crypto."
+            body="Deposit USDC into the Cusp Vault and earn yield sourced from real borrower interest, high-probability outcome farming, and LP fees on Kalshi markets. No emissions, uncorrelated with crypto."
             href="/vault"
             cta="Open Vault"
             visual={

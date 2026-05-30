@@ -18,10 +18,10 @@ import {
 } from "@/hooks/useDflowMarkets";
 import { useDflowWebSocket } from "@/hooks/useDflowWebSocket";
 import { usePhantom, useSolana } from "@/lib/wallet";
-import { VersionedTransaction } from "@solana/web3.js";
+import { PublicKey, VersionedTransaction } from "@solana/web3.js";
 import { dflowMarketToCusp, fetchOrderQuote } from "@/lib/dflow-api";
 import { MAINNET_USDC_MINT } from "@/lib/network-config";
-import { getMainnetConnection } from "@/lib/solana";
+import { assertVersionedTransactionSimulation, getMainnetConnection } from "@/lib/solana";
 import { MIN_TRADE_USDC } from "@/lib/protocol-constants";
 import { supabase } from "@/lib/supabase";
 import { useKYC } from "@/hooks/useKYC";
@@ -363,6 +363,51 @@ const MarketDetail = () => {
     prevPricesRef.current = key;
   }, [livePrices]);
 
+  const buildDirectTradeError = useCallback(
+    async (rawMessage: string, walletAddress: string, userMainnetUsdc: number, amountUsdc: number) => {
+      const normalized = rawMessage.toLowerCase();
+      let mainnetSol = 0;
+
+      try {
+        mainnetSol = (await getMainnetConnection().getBalance(new PublicKey(walletAddress), "confirmed")) / 1e9;
+      } catch {
+        mainnetSol = 0;
+      }
+
+      const hasEnoughUsdc = userMainnetUsdc + 1e-9 >= amountUsdc;
+      const hasEnoughSolForFees = mainnetSol > 0.002;
+
+      if (
+        normalized.includes("insufficient funds") ||
+        normalized.includes("insufficient lamports")
+      ) {
+        if (!hasEnoughUsdc) {
+          return `Trade failed because the wallet does not have enough mainnet USDC. Have $${userMainnetUsdc.toFixed(2)}, need $${amountUsdc.toFixed(2)}.`;
+        }
+        return `Trade failed because the wallet does not have enough mainnet SOL for fees. Mainnet SOL balance is ${mainnetSol.toFixed(4)}.`;
+      }
+
+      if (normalized.includes("simulation")) {
+        const hints: string[] = [];
+        if (!hasEnoughUsdc) {
+          hints.push(`wallet USDC is $${userMainnetUsdc.toFixed(2)} but the trade needs $${amountUsdc.toFixed(2)}`);
+        }
+        if (!hasEnoughSolForFees) {
+          hints.push(`mainnet SOL for fees is low (${mainnetSol.toFixed(4)} SOL)`);
+        }
+
+        if (hints.length === 0) {
+          return `Transaction simulation failed on the DFlow route. Your wallet has enough displayed USDC, so this is more likely a route/account issue than a simple balance issue. Details: ${rawMessage}`;
+        }
+
+        return `Transaction simulation failed. Possible causes: ${hints.join(" · ")}. Details: ${rawMessage}`;
+      }
+
+      return rawMessage;
+    },
+    []
+  );
+
   const handleTrade = async () => {
     if (!market || !solanaAddress) {
       setTradeError("Connect your wallet to trade");
@@ -448,15 +493,21 @@ const MarketDetail = () => {
       }
       const txBytes = Uint8Array.from(atob(transaction), (c) => c.charCodeAt(0));
       const tx = VersionedTransaction.deserialize(txBytes);
+      const mainnetConnection = getMainnetConnection();
 
       let result;
       try {
-        result = await solana.signAndSendTransaction(tx, getMainnetConnection());
+        await assertVersionedTransactionSimulation(tx, mainnetConnection);
+        result = await solana.signAndSendTransaction(tx, mainnetConnection);
       } catch (signErr) {
         const msg = signErr instanceof Error ? signErr.message : String(signErr);
-        if (msg.toLowerCase().includes("revert") || msg.toLowerCase().includes("simulation")) {
+        if (
+          msg.toLowerCase().includes("revert") ||
+          msg.toLowerCase().includes("simulation") ||
+          msg.toLowerCase().includes("insufficient")
+        ) {
           throw new Error(
-            `Transaction simulation failed. This usually means insufficient balance (have $${userMainnetUsdc.toFixed(2)}, need $${amountNum.toFixed(2)}) or insufficient SOL for network fees. Deposit more USDC to your Solflare wallet.`
+            await buildDirectTradeError(msg, solanaAddress, userMainnetUsdc, amountNum)
           );
         }
         throw signErr;

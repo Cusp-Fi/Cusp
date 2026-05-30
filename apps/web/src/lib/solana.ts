@@ -2,6 +2,7 @@ import {
   Connection,
   PublicKey,
   Transaction,
+  VersionedTransaction,
   SystemProgram,
   LAMPORTS_PER_SOL,
 } from "@solana/web3.js";
@@ -56,6 +57,48 @@ export function getMainnetConnection(): Connection {
 
 export function getEarnVaultConnection(): Connection {
   return isTestnet ? getConnection() : getMainnetConnection();
+}
+
+function summarizeSimulationLogs(logs: string[] | null | undefined): string {
+  if (!logs?.length) return "";
+
+  const importantLogs = logs.filter((log) => {
+    const lower = log.toLowerCase();
+    return (
+      lower.includes("error") ||
+      lower.includes("failed") ||
+      lower.includes("insufficient") ||
+      lower.includes("custom program error") ||
+      lower.includes("slippage") ||
+      lower.includes("owner") ||
+      lower.includes("account")
+    );
+  });
+
+  return (importantLogs.length ? importantLogs : logs.slice(-8)).join(" | ");
+}
+
+export async function assertVersionedTransactionSimulation(
+  tx: VersionedTransaction,
+  connection: Connection
+): Promise<void> {
+  const simulation = await connection.simulateTransaction(tx, {
+    sigVerify: false,
+    replaceRecentBlockhash: true,
+    commitment: "confirmed",
+    innerInstructions: true,
+  });
+
+  if (!simulation.value.err) return;
+
+  const err =
+    typeof simulation.value.err === "string"
+      ? simulation.value.err
+      : JSON.stringify(simulation.value.err);
+  const logs = summarizeSimulationLogs(simulation.value.logs);
+  throw new Error(
+    logs ? `Transaction simulation failed: ${err}. ${logs}` : `Transaction simulation failed: ${err}`
+  );
 }
 
 export const USDC_MINT = new PublicKey(USDC_MINT_ADDRESS);

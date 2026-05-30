@@ -28,17 +28,26 @@ import {
 type LoanCardView = ActiveLoan & {
   borrowAsset?: string;
   liquidationPrice?: number;
+  liquidationValue?: number | null;
+  executableBidPrice?: number | null;
+  liquidationFillRatio?: number | null;
+  priceSource?: string | null;
+  healthUpdatedAt?: string | null;
   positionStateLabel?: string | null;
   helperText?: string | null;
 };
 
 /* ── helpers ── */
 
-function outcomeLoanToActive(loan: OutcomeLoanRow): ActiveLoan {
+function outcomeLoanToActive(loan: OutcomeLoanRow): LoanCardView {
   const ltv =
     loan.collateral_value_usdc > 0
       ? Math.round((loan.borrowed_amount_usdc / loan.collateral_value_usdc) * 100)
       : 0;
+  const resolutionDate =
+    loan.resolution_time && loan.resolution_time > 0
+      ? new Date(loan.resolution_time * 1000).toISOString()
+      : loan.expires_at ?? new Date(Date.now() + 7 * 864e5).toISOString();
   return {
     id: loan.id,
     marketName: loan.market_ticker,
@@ -46,13 +55,17 @@ function outcomeLoanToActive(loan: OutcomeLoanRow): ActiveLoan {
     collateralValue: loan.collateral_value_usdc,
     borrowedAmount: loan.borrowed_amount_usdc,
     healthFactor: loan.health_factor ?? 1.2,
-    resolutionDate:
-      loan.expires_at ?? new Date(Date.now() + 7 * 864e5).toISOString(),
+    resolutionDate,
     ltv,
+    liquidationValue: loan.liquidation_value_usdc,
+    executableBidPrice: loan.executable_bid_price,
+    liquidationFillRatio: loan.liquidation_fill_ratio,
+    priceSource: loan.price_source,
+    healthUpdatedAt: loan.health_updated_at,
   };
 }
 
-function collateralPositionToActive(position: OutcomeCollateralPosition): ActiveLoan {
+function collateralPositionToActive(position: OutcomeCollateralPosition): LoanCardView {
   const collateralValue =
     position.current_value ?? position.snapshot_value_usdc;
   const borrowedAmount =
@@ -65,6 +78,10 @@ function collateralPositionToActive(position: OutcomeCollateralPosition): Active
     borrowedAmount > 0
       ? (position.health_factor ?? 1.2)
       : 9.99;
+  const resolutionDate =
+    position.resolution_time && position.resolution_time > 0
+      ? new Date(position.resolution_time * 1000).toISOString()
+      : position.expires_at ?? new Date(Date.now() + 7 * 864e5).toISOString();
 
   return {
     id: position.loan_id ?? position.collateral_lot_id,
@@ -73,9 +90,13 @@ function collateralPositionToActive(position: OutcomeCollateralPosition): Active
     collateralValue,
     borrowedAmount,
     healthFactor,
-    resolutionDate:
-      position.expires_at ?? new Date(Date.now() + 7 * 864e5).toISOString(),
+    resolutionDate,
     ltv,
+    liquidationValue: position.liquidation_value_usdc,
+    executableBidPrice: position.executable_bid_price,
+    liquidationFillRatio: position.liquidation_fill_ratio,
+    priceSource: position.price_source,
+    healthUpdatedAt: position.health_updated_at,
   };
 }
 
@@ -105,7 +126,10 @@ const LendPage = () => {
   const activeCustodyPositions = useMemo(
     () =>
       collateralPositions.filter(
-        (position) => position.loan_status === "active" || position.loan_status === "pending"
+        (position) =>
+          position.loan_status === "active" ||
+          position.loan_status === "pending" ||
+          position.loan_status === "liquidating"
       ),
     [collateralPositions]
   );
@@ -272,7 +296,7 @@ const LendPage = () => {
                   )}
                 </h3>
                 {borrowablePositions.length > 0 && (
-                  <span className="text-[10px] text-muted-foreground">30% max LTV · live DFlow prices</span>
+                  <span className="text-[10px] text-muted-foreground">50% max LTV · live DFlow prices</span>
                 )}
               </div>
 
@@ -446,7 +470,7 @@ const LendPage = () => {
             {/* ── Live DFlow Markets (discovery) ── */}
             <div>
               <div className="flex items-center justify-between mb-3">
-                <h3 className="text-sm font-medium text-foreground">Eligible DFlow Markets</h3>
+                <h3 className="text-sm font-medium text-foreground">Eligible Kalshi Markets</h3>
                 <Link
                   to="/markets"
                   className="text-[11px] text-cusp-teal hover:underline font-medium inline-flex items-center gap-0.5"
@@ -547,7 +571,7 @@ const LendPage = () => {
                   ["Safe LTV", "35%"],
                   ["Liquidation threshold", "60% LTV"],
                   ["Borrow APR", `${(poolState?.borrowRateApr ?? 8).toFixed(1)}%`],
-                  ["Collateral", "DFlow YES/NO tokens"],
+                  ["Collateral", "YES/NO SPL tokens"],
                   ["Borrow asset", "USDC"],
                   ["Hard expiry", "7 days"],
                   ["Health < 1.0", "→ Liquidation"],

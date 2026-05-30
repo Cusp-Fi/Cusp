@@ -7,6 +7,11 @@ interface LoanCardProps {
   loan: ActiveLoan & {
     borrowAsset?: string;
     liquidationPrice?: number;
+    liquidationValue?: number | null;
+    executableBidPrice?: number | null;
+    liquidationFillRatio?: number | null;
+    priceSource?: string | null;
+    healthUpdatedAt?: string | null;
     positionStateLabel?: string | null;
     helperText?: string | null;
   };
@@ -18,6 +23,13 @@ function formatUsd(value: number): string {
     minimumFractionDigits: value > 0 && value < 1 ? 2 : 0,
     maximumFractionDigits: value > 0 && value < 10 ? 3 : 2,
   });
+}
+
+function formatHealthTimestamp(value?: string | null): string {
+  if (!value) return "pending";
+  const seconds = Math.max(0, Math.floor((Date.now() - new Date(value).getTime()) / 1000));
+  if (seconds < 60) return `${seconds}s ago`;
+  return `${Math.floor(seconds / 60)}m ago`;
 }
 
 const LoanCard = ({ loan, onRepay }: LoanCardProps) => {
@@ -88,6 +100,33 @@ const LoanCard = ({ loan, onRepay }: LoanCardProps) => {
           </span>
         </div>
       </div>
+
+      {isBorrowed && (
+        <div className="mt-3 grid grid-cols-2 gap-3 rounded-md border border-border/70 bg-bg-2 p-3 text-[10px]">
+          <div>
+            <span className="block uppercase tracking-wider text-muted-foreground">Liquidation value</span>
+            <span className="font-mono text-foreground">
+              {loan.liquidationValue != null ? `$${formatUsd(loan.liquidationValue)}` : "syncing"}
+            </span>
+          </div>
+          <div>
+            <span className="block uppercase tracking-wider text-muted-foreground">Live health sync</span>
+            <span className="font-mono text-foreground">{formatHealthTimestamp(loan.healthUpdatedAt)}</span>
+          </div>
+          <div>
+            <span className="block uppercase tracking-wider text-muted-foreground">Executable bid</span>
+            <span className="font-mono text-foreground">
+              {loan.executableBidPrice != null ? `$${loan.executableBidPrice.toFixed(3)}` : "—"}
+            </span>
+          </div>
+          <div>
+            <span className="block uppercase tracking-wider text-muted-foreground">Depth filled</span>
+            <span className="font-mono text-foreground">
+              {loan.liquidationFillRatio != null ? `${Math.round(loan.liquidationFillRatio * 100)}%` : "fallback"}
+            </span>
+          </div>
+        </div>
+      )}
 
       {loan.helperText ? (
         <div className="mt-3 pt-3 border-t border-border">

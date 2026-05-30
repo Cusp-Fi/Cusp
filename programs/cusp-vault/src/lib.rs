@@ -5,6 +5,7 @@ use solana_program::{
     entrypoint::ProgramResult,
     hash::hash,
     msg,
+    program_option::COption,
     program::{invoke, invoke_signed},
     program_error::ProgramError,
     program_pack::Pack,
@@ -279,10 +280,13 @@ fn deposit(program_id: &Pubkey, accounts: &[AccountInfo], usdc_amount: u64) -> P
     if user_usdc.mint != state.usdc_mint || user_usdc.owner != *user.key {
         return Err(VaultError::InvalidAccount.into());
     }
-    if user_cusdc.mint != state.cusdc_mint || mint.mint_authority.is_none() {
+    if user_cusdc.mint != state.cusdc_mint
+        || user_cusdc.owner != *user.key
+        || mint.mint_authority != COption::Some(*vault_state.key)
+    {
         return Err(VaultError::InvalidAccount.into());
     }
-    if vault_usdc.mint != state.usdc_mint {
+    if vault_usdc.mint != state.usdc_mint || vault_usdc.owner != *vault_state.key {
         return Err(VaultError::InvalidAccount.into());
     }
 
@@ -383,7 +387,7 @@ fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], cusdc_amount: u64) ->
     if user_cusdc.mint != state.cusdc_mint || user_cusdc.owner != *user.key {
         return Err(VaultError::InvalidAccount.into());
     }
-    if vault_usdc.mint != state.usdc_mint {
+    if vault_usdc.mint != state.usdc_mint || vault_usdc.owner != *vault_state.key {
         return Err(VaultError::InvalidAccount.into());
     }
     if state.total_cusdc_supply == 0 {
@@ -672,8 +676,13 @@ fn create_pda_account<'a>(
 }
 
 fn load_vault_state(account: &AccountInfo) -> Result<VaultState, ProgramError> {
+    if account.owner != &id() {
+        return Err(VaultError::InvalidAccount.into());
+    }
     let data = account.data.borrow();
-    if data.len() < VAULT_STATE_DISCRIMINATOR_LEN {
+    if data.len() < VAULT_STATE_DISCRIMINATOR_LEN
+        || data[..VAULT_STATE_DISCRIMINATOR_LEN] != legacy_account_discriminator("VaultState")
+    {
         return Err(VaultError::InvalidAccount.into());
     }
     VaultState::try_from_slice(&data[VAULT_STATE_DISCRIMINATOR_LEN..]).map_err(|_| VaultError::InvalidAccount.into())

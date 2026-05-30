@@ -5,6 +5,7 @@ use solana_program::{
     entrypoint::ProgramResult,
     hash::hash,
     msg,
+    program_option::COption,
     program::{invoke, invoke_signed},
     program_error::ProgramError,
     program_pack::Pack,
@@ -294,11 +295,17 @@ fn deposit(program_id: &Pubkey, accounts: &[AccountInfo], usdc_amount: u64) -> P
     let user_usdc = unpack_token_account(user_usdc_account)?;
     let user_cusdt = unpack_token_account(user_cusdt_account)?;
     let vault_usdc = unpack_token_account(vault_usdc_account)?;
+    let mint = Mint::unpack(&cusdt_mint.data.borrow())?;
 
     if user_usdc.mint != state.usdc_mint || user_usdc.owner != *user.key {
         return Err(EarnVaultError::InvalidAccount.into());
     }
-    if user_cusdt.mint != state.cusdt_mint || vault_usdc.mint != state.usdc_mint {
+    if user_cusdt.mint != state.cusdt_mint
+        || user_cusdt.owner != *user.key
+        || mint.mint_authority != COption::Some(*vault_state.key)
+        || vault_usdc.mint != state.usdc_mint
+        || vault_usdc.owner != *vault_state.key
+    {
         return Err(EarnVaultError::InvalidAccount.into());
     }
 
@@ -395,7 +402,11 @@ fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], cusdt_amount: u64) ->
     if user_usdc.mint != state.usdc_mint || user_usdc.owner != *user.key {
         return Err(EarnVaultError::InvalidAccount.into());
     }
-    if user_cusdt.mint != state.cusdt_mint || user_cusdt.owner != *user.key || vault_usdc.mint != state.usdc_mint {
+    if user_cusdt.mint != state.cusdt_mint
+        || user_cusdt.owner != *user.key
+        || vault_usdc.mint != state.usdc_mint
+        || vault_usdc.owner != *vault_state.key
+    {
         return Err(EarnVaultError::InvalidAccount.into());
     }
     if state.total_cusdt_supply == 0 {
@@ -561,7 +572,13 @@ fn create_pda_account<'a>(
 }
 
 fn load_vault_state(account: &AccountInfo) -> Result<VaultState, ProgramError> {
+    if account.owner != &id() {
+        return Err(EarnVaultError::InvalidAccount.into());
+    }
     let data = account.data.borrow();
+    if data.len() < DISC_LEN || data[..DISC_LEN] != legacy_account_discriminator("VaultState") {
+        return Err(EarnVaultError::InvalidAccount.into());
+    }
     VaultState::try_from_slice(&data[DISC_LEN..]).map_err(|_| EarnVaultError::InvalidAccount.into())
 }
 

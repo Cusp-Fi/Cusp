@@ -131,7 +131,14 @@ export default function MainnetPoolPanel({
           </span>
         </div>
         <div className="rounded-md border border-border bg-bg-2 p-3">
-          <span className="text-muted-foreground block mb-1">Pool liquidity</span>
+          <span className="text-muted-foreground block mb-1">
+            Pool liquidity
+            {poolState.liquiditySource === "onchain" ? (
+              <span className="ml-1 text-[9px] font-semibold uppercase tracking-wide text-cusp-green">
+                Live
+              </span>
+            ) : null}
+          </span>
           <span className="font-mono text-foreground">
             {(poolState?.availableLiquidity ?? 0).toFixed(2)} USDC
           </span>

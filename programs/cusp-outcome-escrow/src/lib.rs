@@ -281,7 +281,7 @@ fn initialize_position(
 }
 
 fn deposit_collateral(
-    _program_id: &Pubkey,
+    program_id: &Pubkey,
     accounts: &[AccountInfo],
     amount: u64,
 ) -> ProgramResult {
@@ -303,9 +303,22 @@ fn deposit_collateral(
     if escrow_config.is_paused {
         return Err(EscrowError::VaultPaused.into());
     }
+    let (expected_config, _) = Pubkey::find_program_address(&[CONFIG_SEED], program_id);
+    require_key(config, &expected_config)?;
 
     let mut collateral_position: CollateralPosition =
         load_with_discriminator(position, "CollateralPosition")?;
+    let expected_position = Pubkey::find_program_address(
+        &[
+            POSITION_SEED,
+            collateral_position.owner.as_ref(),
+            collateral_position.mint.as_ref(),
+            &collateral_position.position_id.to_le_bytes(),
+        ],
+        program_id,
+    )
+    .0;
+    require_key(position, &expected_position)?;
     if collateral_position.owner != *user.key
         || collateral_position.escrow_config != *config.key
         || collateral_position.vault_token_account != *vault_token_account.key
@@ -392,6 +405,17 @@ fn transfer_out_of_vault(
 
     let mut collateral_position: CollateralPosition =
         load_with_discriminator(position, "CollateralPosition")?;
+    let expected_position = Pubkey::find_program_address(
+        &[
+            POSITION_SEED,
+            collateral_position.owner.as_ref(),
+            collateral_position.mint.as_ref(),
+            &collateral_position.position_id.to_le_bytes(),
+        ],
+        program_id,
+    )
+    .0;
+    require_key(position, &expected_position)?;
     if collateral_position.escrow_config != *config.key
         || collateral_position.vault_token_account != *vault_token_account.key
     {
@@ -487,6 +511,9 @@ fn load_with_discriminator<T: BorshDeserialize>(
     account: &AccountInfo,
     name: &str,
 ) -> Result<T, ProgramError> {
+    if account.owner != &id() {
+        return Err(ProgramError::IncorrectProgramId);
+    }
     let data = account.try_borrow_data()?;
     if data.len() < 8 || data[..8] != state_discriminator(name) {
         return Err(ProgramError::InvalidAccountData);

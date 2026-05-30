@@ -6,12 +6,18 @@ export type OutcomeLoanRow = {
   status: string;
   borrowed_amount_usdc: number;
   health_factor: number | null;
+  liquidation_value_usdc: number | null;
+  executable_bid_price: number | null;
+  liquidation_fill_ratio: number | null;
+  price_source: string | null;
+  health_updated_at: string | null;
   max_ltv_bps: number;
   liquidation_threshold_bps: number;
   collateral_value_usdc: number;
   market_ticker: string;
   side: "YES" | "NO";
   expires_at: string | null;
+  resolution_time: number | null;
 };
 
 export function useOutcomeLoans(walletAddress: string | null | undefined) {
@@ -26,7 +32,7 @@ export function useOutcomeLoans(walletAddress: string | null | undefined) {
       return result.loans ?? [];
     },
     enabled: !!walletAddress,
-    refetchInterval: 30_000,
-    staleTime: 15_000,
+    refetchInterval: 10_000,
+    staleTime: 5_000,
   });
 }

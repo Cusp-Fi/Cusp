@@ -11,6 +11,8 @@ export function getRailwayPool(): Pool {
     _pool = new Pool({
       connectionString: DATABASE_URL,
       ssl: DATABASE_URL.includes("railway") ? { rejectUnauthorized: false } : undefined,
+      connectionTimeoutMillis: 5_000,
+      idleTimeoutMillis: 30_000,
       max: 10,
     });
   }
@@ -38,5 +40,29 @@ export async function withRailwayTransaction<T>(
     throw error;
   } finally {
     client.release();
+  }
+}
+
+export async function checkRailwayHealth() {
+  if (!DATABASE_URL) {
+    return {
+      ok: false,
+      state: "not_configured" as const,
+      error: "DATABASE_URL not configured",
+    };
+  }
+
+  try {
+    await railwayQuery("select 1");
+    return {
+      ok: true,
+      state: "reachable" as const,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      state: "unreachable" as const,
+      error: error instanceof Error ? error.message : "Unknown database error",
+    };
   }
 }

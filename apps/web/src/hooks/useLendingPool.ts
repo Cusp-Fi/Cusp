@@ -9,7 +9,9 @@ export interface LendingPoolState {
   poolStatusLabel: string;
   asset: "USDC";
   totalPoolSize: number;
+  ledgerTotalPoolSize: number;
   availableLiquidity: number;
+  ledgerAvailableLiquidity: number;
   totalBorrowed: number;
   utilizationRate: number;
   lenderApyPlaceholder: number;
@@ -18,6 +20,7 @@ export interface LendingPoolState {
   poolPublicKey: string | null;
   poolReady: boolean;
   onchainBalance: number;
+  liquiditySource: "onchain" | "ledger";
   userPosition?: {
     depositedAmount: number;
     availableAmount: number;
@@ -50,15 +53,23 @@ async function fetchLendingPoolState(walletAddress?: string | null): Promise<Len
   const search = new URLSearchParams();
   if (walletAddress) search.set("wallet_address", walletAddress);
   const result = await cuspApiFetch<PoolApiResponse>(
-    `/api/mainnet-pool/state${search.toString() ? `?${search.toString()}` : ""}`
+    `/api/mainnet-pool/state${search.toString() ? `?${search.toString()}` : ""}`,
+    { cache: "no-store" }
   );
 
-  const totalPoolSize = Number(result.total_deposited ?? 0);
+  const ledgerTotalPoolSize = Number(result.total_deposited ?? 0);
   const totalBorrowed = Number(result.borrowed_liquidity ?? 0);
-  const availableLiquidity = Number(result.available_liquidity ?? 0);
+  const ledgerAvailableLiquidity = Number(result.available_liquidity ?? 0);
+  const onchainBalance = Number(result.onchain_balance ?? 0);
+  const poolReady = Boolean(result.pool_public_key);
+  const hasLiveOnchainBalance = poolReady && result.onchain_balance != null;
+  const availableLiquidity = hasLiveOnchainBalance ? onchainBalance : ledgerAvailableLiquidity;
+  const totalPoolSize = hasLiveOnchainBalance
+    ? availableLiquidity + totalBorrowed
+    : ledgerTotalPoolSize;
+  const liquiditySource = hasLiveOnchainBalance ? "onchain" : "ledger";
   const utilizationRate = totalPoolSize > 0 ? totalBorrowed / totalPoolSize : 0;
   const lenderApyPlaceholder = TARGET_LENDER_APY;
-  const poolReady = Boolean(result.pool_public_key);
 
   return {
     poolStatus: poolReady ? (isTestnet ? "capped_beta" : "mainnet_live") : "capped_beta",
@@ -69,7 +80,9 @@ async function fetchLendingPoolState(walletAddress?: string | null): Promise<Len
       : "Pool Setup Pending",
     asset: "USDC",
     totalPoolSize,
+    ledgerTotalPoolSize,
     availableLiquidity,
+    ledgerAvailableLiquidity,
     totalBorrowed,
     utilizationRate,
     lenderApyPlaceholder,
@@ -77,7 +90,8 @@ async function fetchLendingPoolState(walletAddress?: string | null): Promise<Len
     activeLoans: Number(result.active_loans ?? 0),
     poolPublicKey: result.pool_public_key ?? null,
     poolReady,
-    onchainBalance: Number(result.onchain_balance ?? 0),
+    onchainBalance,
+    liquiditySource,
     userPosition: result.user_position
       ? {
           depositedAmount: Number(result.user_position.deposited_amount ?? 0),
@@ -93,8 +107,9 @@ export function useLendingPool(walletAddress?: string | null) {
   return useQuery({
     queryKey: ["lendingPool", walletAddress ?? "anon"],
     queryFn: () => fetchLendingPoolState(walletAddress),
-    staleTime: 15_000,
-    refetchInterval: 30_000,
-    refetchOnWindowFocus: false,
+    staleTime: 2_000,
+    refetchInterval: 5_000,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   });
 }

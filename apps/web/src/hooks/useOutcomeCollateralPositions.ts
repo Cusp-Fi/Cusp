@@ -22,9 +22,15 @@ export type OutcomeCollateralPosition = {
   borrowed_amount_usdc: number;
   accrued_interest_usdc: number;
   health_factor: number | null;
+  liquidation_value_usdc: number | null;
+  executable_bid_price: number | null;
+  liquidation_fill_ratio: number | null;
+  price_source: string | null;
+  health_updated_at: string | null;
   deposit_tx_signature: string | null;
   borrow_tx_signature: string | null;
   expires_at: string | null;
+  resolution_time: number | null;
   custody_wallet: string;
   created_at: string;
   updated_at: string;
@@ -47,8 +53,8 @@ export function useOutcomeCollateralPositions(walletAddress: string | null | und
       return result.positions ?? [];
     },
     enabled: !!walletAddress,
-    refetchInterval: 20_000,
-    staleTime: 10_000,
+    refetchInterval: 10_000,
+    staleTime: 5_000,
     refetchOnWindowFocus: false,
   });
 }

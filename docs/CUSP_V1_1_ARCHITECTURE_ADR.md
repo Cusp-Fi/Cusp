@@ -4,6 +4,11 @@ Status: accepted for implementation
 Date: 2026-04-21  
 Source delta: `../CUSP_ARCHITECTURE_CHANGES.md`
 
+> Liquidation update: the opposite-token liquidation path in this ADR is superseded by
+> `docs/CUSP_INTENT_BASED_LIQUIDATION_README.md`. Keep the risk-tier and early-closure
+> sections as v1.1 baseline material, but use the newer RFQ liquidation README as the
+> target liquidation design.
+
 ## Decision
 
 CUSP v1.1 moves the protocol from a single-vault, hard-expiry lending design to a tiered risk architecture with cleaner liquidation mechanics:

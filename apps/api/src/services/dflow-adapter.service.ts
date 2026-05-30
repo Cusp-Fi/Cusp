@@ -92,6 +92,19 @@ export async function fetchMarketByMint(mint: string): Promise<any> {
   return res.json();
 }
 
+export interface DflowOrderbook {
+  yes_bids: Record<string, string | number>;
+  no_bids: Record<string, string | number>;
+}
+
+export async function fetchOrderbook(ticker: string): Promise<DflowOrderbook> {
+  const res = await fetch(`${DFLOW_METADATA_BASE}/api/v1/orderbook/${ticker}`, {
+    headers: dflowHeaders(),
+  });
+  if (!res.ok) throw new Error(`Orderbook fetch failed: ${res.status}`);
+  return (await res.json()) as DflowOrderbook;
+}
+
 export async function fetchMarkets(params?: {
   status?: string;
   limit?: number;

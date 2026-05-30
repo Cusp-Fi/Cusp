@@ -4,7 +4,7 @@ import { usePhantom, useSolana } from "@/lib/wallet";
 import { cuspApiFetch } from "@/lib/cusp-api";
 import { supabase } from "@/lib/supabase";
 import { fetchOrderQuote } from "@/lib/dflow-api";
-import { getMainnetConnection } from "@/lib/solana";
+import { assertVersionedTransactionSimulation, getMainnetConnection } from "@/lib/solana";
 import { VersionedTransaction } from "@solana/web3.js";
 import { MIN_TRADE_USDC, MAX_PROTOCOL_LEVERAGE } from "@/lib/protocol-constants";
 
@@ -167,7 +167,9 @@ export function useLeveragedTrade() {
 
       const txBytes = Uint8Array.from(atob(transaction), (c) => c.charCodeAt(0));
       const tx = VersionedTransaction.deserialize(txBytes);
-      const sig = await solana.signAndSendTransaction(tx, getMainnetConnection());
+      const mainnetConnection = getMainnetConnection();
+      await assertVersionedTransactionSimulation(tx, mainnetConnection);
+      const sig = await solana.signAndSendTransaction(tx, mainnetConnection);
 
       // 4. Record trade execution
       setStatus("confirming");

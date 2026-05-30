@@ -5,11 +5,10 @@ import {
   useWallet,
   useConnection,
 } from "@solana/wallet-adapter-react";
-import { WalletAdapterNetwork } from "@solana/wallet-adapter-base";
 import { PhantomWalletAdapter } from "@solana/wallet-adapter-phantom";
 import { SolflareWalletAdapter } from "@solana/wallet-adapter-solflare";
 import { Connection, Transaction, VersionedTransaction } from "@solana/web3.js";
-import { SOLANA_NETWORK, SOLANA_RPC_URL } from "@/lib/network-config";
+import { SOLANA_RPC_URL } from "@/lib/network-config";
 import { X, LogOut, Copy, Check } from "lucide-react";
 
 
@@ -18,16 +17,14 @@ const WalletModalContext = createContext<{ open: () => void }>({
 });
 
 export function SolflareProviderWrapper({ children }: { children: React.ReactNode }) {
-  const walletNetwork =
-    SOLANA_NETWORK === "devnet"
-      ? WalletAdapterNetwork.Devnet
-      : WalletAdapterNetwork.Mainnet;
   const wallets = useMemo(
     () => [
       new PhantomWalletAdapter(),
-      new SolflareWalletAdapter({ network: walletNetwork }),
+      // Keep the wallet adapter network-neutral. /vault uses devnet while
+      // /markets and /lend send mainnet transactions from the same app session.
+      new SolflareWalletAdapter(),
     ],
-    [walletNetwork]
+    []
   );
 
   return (
@@ -57,21 +54,37 @@ function WalletModalProvider({ children }: { children: React.ReactNode }) {
 function WalletModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
   const { publicKey, connected, connecting, select, wallets, wallet, connect, disconnect } = useWallet();
   const [copied, setCopied] = useState(false);
-
-  if (!isOpen) return null;
+  const [pendingWalletName, setPendingWalletName] = useState<string | null>(null);
 
   const supportedWallets = wallets.filter(
     (entry) => entry.adapter.name === "Phantom" || entry.adapter.name === "Solflare"
   );
 
+  if (!isOpen) return null;
+
   const handleConnect = async (walletName: string) => {
     const target = supportedWallets.find((w) => w.adapter.name === walletName);
-    if (!target) return;
-    select(target.adapter.name);
+    if (!target || connecting) return;
+
     try {
+      setPendingWalletName(target.adapter.name);
+
+      if (wallet?.adapter.name && wallet.adapter.name !== target.adapter.name && connected) {
+        await disconnect().catch(() => undefined);
+      }
+
+      if (wallet?.adapter.name !== target.adapter.name) {
+        select(target.adapter.name);
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+
       await connect();
       onClose();
-    } catch {}
+    } catch {
+      // ignore wallet popup / user rejection here; UI stays interactive
+    } finally {
+      setPendingWalletName(null);
+    }
   };
 
   const handleDisconnect = async () => {
@@ -168,7 +181,7 @@ function WalletModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void
                   </div>
                 )}
                 <span className="text-sm font-medium text-foreground">{adapter.name}</span>
-                {connecting && (
+                {(connecting || pendingWalletName === adapter.name) && (
                   <span className="ml-auto font-mono text-xs text-cusp-teal">Connecting...</span>
                 )}
               </button>
@@ -181,6 +194,41 @@ function WalletModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void
       </div>
     </div>
   );
+}
+
+function flattenWalletError(error: unknown): string {
+  const seen = new Set<unknown>();
+
+  const collect = (value: unknown): string[] => {
+    if (!value || seen.has(value)) return [];
+    if (typeof value !== "object") {
+      return typeof value === "string" && value.trim() ? [value.trim()] : [];
+    }
+
+    seen.add(value);
+    const candidate = value as {
+      name?: string;
+      message?: string;
+      cause?: unknown;
+      error?: unknown;
+      logs?: unknown;
+    };
+
+    const parts: string[] = [];
+    if (candidate.message && candidate.message.trim()) parts.push(candidate.message.trim());
+    if (Array.isArray(candidate.logs)) {
+      for (const log of candidate.logs) {
+        if (typeof log === "string" && log.trim()) parts.push(log.trim());
+      }
+    }
+
+    parts.push(...collect(candidate.cause));
+    parts.push(...collect(candidate.error));
+    return parts;
+  };
+
+  const messages = [...new Set(collect(error).filter(Boolean))];
+  return messages.join(" | ") || "Wallet transaction failed";
 }
 
 export function usePhantom() {
@@ -196,7 +244,13 @@ export function usePhantom() {
 }
 
 export function useSolana() {
-  const { publicKey, connected, sendTransaction, signMessage } = useWallet();
+  const {
+    publicKey,
+    connected,
+    sendTransaction,
+    signMessage,
+    signTransaction,
+  } = useWallet();
   const { connection } = useConnection();
 
   const solana =
@@ -206,8 +260,25 @@ export function useSolana() {
             tx: Transaction | VersionedTransaction,
             targetConnection?: Connection
           ) => {
-            const signature = await sendTransaction(tx, targetConnection ?? connection);
-            return signature;
+            const activeConnection = targetConnection ?? connection;
+            try {
+              if (tx instanceof VersionedTransaction) {
+                if (!signTransaction) {
+                  throw new Error("Wallet does not support transaction signing");
+                }
+
+                const signedTx = await signTransaction(tx);
+                return await activeConnection.sendRawTransaction(signedTx.serialize(), {
+                  skipPreflight: false,
+                  preflightCommitment: "confirmed",
+                  maxRetries: 3,
+                });
+              }
+
+              return await sendTransaction(tx, activeConnection);
+            } catch (error) {
+              throw new Error(flattenWalletError(error));
+            }
           },
           signMessage: async (message: Uint8Array) => {
             return await signMessage!(message);
@@ -217,7 +288,7 @@ export function useSolana() {
 
   return {
     solana,
-    isAvailable: connected && !!publicKey && !!signMessage,
+    isAvailable: connected && !!publicKey,
   };
 }
 
